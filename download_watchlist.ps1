@@ -1,31 +1,92 @@
+param(
+    [string]$Watchlist = 'watchlist.txt',
+    [string]$DataDir = 'to\ohlc\data'
+)
 @'
 import re, sys, time, pathlib, json, requests, pandas as pd
 
 repo = pathlib.Path(sys.argv[1]).resolve()
-watchlist = repo / 'watchlist.txt'
-data_dir = repo / 'to' / 'ohlc' / 'data'
+watchlist_arg = sys.argv[2] if len(sys.argv) > 2 and sys.argv[2] else 'watchlist.txt'
+data_dir_arg = sys.argv[3] if len(sys.argv) > 3 and sys.argv[3] else 'to/ohlc/data'
+watchlist = pathlib.Path(watchlist_arg)
+if not watchlist.is_absolute():
+    watchlist = repo / watchlist
+data_dir = pathlib.Path(data_dir_arg)
+if not data_dir.is_absolute():
+    data_dir = repo / data_dir
 data_dir.mkdir(parents=True, exist_ok=True)
 lines = watchlist.read_text(encoding='utf-8-sig').splitlines()
-symbols = dict.fromkeys(line.split('#')[0].strip().upper() for line in lines)
+symbols = dict.fromkeys(
+    line.split('#')[0].strip().upper() for line in lines if line.split('#')[0].strip()
+)
 headers = {'User-Agent': 'Mozilla/5.0', 'Referer': 'https://finance.sina.com.cn/'}
+cn_re = re.compile(r'\d{6}(?:\.(?:SH|SS|SZ|BJ))?')
+
+def cn_tencent_code(sym):
+    suffix = ''
+    code = sym
+    if '.' in sym:
+        code, suffix = sym.split('.', 1)
+    suffix = suffix.upper()
+    if suffix in ('SH', 'SS'):
+        prefix = 'sh'
+    elif suffix == 'SZ':
+        prefix = 'sz'
+    elif suffix == 'BJ':
+        prefix = 'bj'
+    elif code.startswith(('5', '6', '9')):
+        prefix = 'sh'
+    elif code.startswith(('4', '8')):
+        prefix = 'bj'
+    else:
+        prefix = 'sz'
+    return f'{prefix}{code}'
+
+def get_tencent_cn(sym):
+    # A-share: 腾讯 fqkline 前复权日线，约 800 根（≈3 年）
+    full = cn_tencent_code(sym)
+    r = requests.get(
+        'https://web.ifzq.gtimg.cn/appstock/app/fqkline/get',
+        params={'param': f'{full},day,,,800,qfq'},
+        headers={'User-Agent': 'Mozilla/5.0', 'Referer': 'https://gu.qq.com/'},
+        timeout=20,
+    )
+    r.raise_for_status()
+    node = (r.json().get('data') or {}).get(full) or {}
+    rows = node.get('qfqday') or node.get('day') or []
+    records = []
+    for row in rows:
+        if not isinstance(row, (list, tuple)) or len(row) < 6:
+            continue
+        try:
+            records.append({
+                'Date': str(row[0]), 'Open': float(row[1]), 'Close': float(row[2]),
+                'High': float(row[3]), 'Low': float(row[4]), 'Volume': float(row[5]),
+            })
+        except (TypeError, ValueError):
+            continue
+    if not records:
+        return pd.DataFrame()
+    df = pd.DataFrame(records)
+    df['Date'] = pd.to_datetime(df['Date'], errors='coerce')
+    df = df.dropna(subset=['Date']).drop_duplicates(subset=['Date'], keep='last')
+    df = df.set_index('Date').sort_index()
+    bad = (df[['Open', 'High', 'Low', 'Close']] <= 0).any(axis=1)
+    bad |= df['High'] < df[['Open', 'Close', 'Low']].max(axis=1) - 1e-6
+    bad |= df['Low'] > df[['Open', 'Close', 'High']].min(axis=1) + 1e-6
+    if bad.any():
+        print(f'{sym}: dropped {int(bad.sum())} invalid OHLC rows', flush=True)
+        df = df.loc[~bad]
+    df['Volume'] = pd.to_numeric(df['Volume'], errors='coerce').fillna(0).clip(lower=0)
+    return df[['Open', 'High', 'Low', 'Close', 'Volume']]
 
 def get_sina(sym):
-    # A-share: 600519.SS / 000001.SZ / 600519
-    if re.fullmatch(r'\d{6}(?:\.(?:SS|SZ))?', sym):
-        code = sym.split('.')[0]
-        prefix = 'sh' if code.startswith(('5', '6', '9')) else 'sz'
-        url = f'https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData?symbol={prefix}{code}&scale=240&ma=no&datalen=800'
-        r = requests.get(url, headers=headers, timeout=15)
-        r.raise_for_status()
-        js = r.json()
-        if not js:
-            return pd.DataFrame()
-        rows = [{'Date': x['day'], 'Open': float(x['open']), 'High': float(x['high']),
-                 'Low': float(x['low']), 'Close': float(x['close']), 'Volume': float(x['volume'])} for x in js]
-        df = pd.DataFrame(rows)
+    # A-share: 600519.SH / 000001.SZ（腾讯复权日线）
+    if cn_re.fullmatch(sym):
+        return get_tencent_cn(sym)
 
     # HK-share: 0700.HK / 00700.HK (via akshare/Sina, old HK_MinKService endpoint is dead)
-    elif re.fullmatch(r'\d{1,5}\.HK', sym):
+    if re.fullmatch(r'\d{1,5}\.HK', sym):
         import akshare as ak
         code = sym.split('.')[0].zfill(5)
         raw = ak.stock_hk_hist_sina(symbol=code)
@@ -105,10 +166,10 @@ for s in symbols:
         print(f'{s}: no data. Existing CSV unchanged.', flush=True)
         failed.append(s)
         continue
-    data.to_csv(data_dir / f'{s}.csv', date_format='%Y-%m-%d')
+    data.to_csv(data_dir / f'{s.lower()}.csv', date_format='%Y-%m-%d')
     print(s, data.index[-1].date(), flush=True)
     time.sleep(1)
 
 if failed:
     print('Skipped:', ', '.join(failed), flush=True)
-'@ | python - "$PSScriptRoot"
+'@ | python - "$PSScriptRoot" "$Watchlist" "$DataDir"
