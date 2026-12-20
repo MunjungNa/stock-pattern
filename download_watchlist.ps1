@@ -1,8 +1,9 @@
 @'
-import re, time, pathlib, json, requests, pandas as pd
+import re, sys, time, pathlib, json, requests, pandas as pd
 
-watchlist = pathlib.Path(r'D:\Repository\stock-pattern-main\watchlist.txt')
-data_dir = pathlib.Path(r'D:\Repository\stock-pattern-main\to\ohlc\data')
+repo = pathlib.Path(sys.argv[1]).resolve()
+watchlist = repo / 'watchlist.txt'
+data_dir = repo / 'to' / 'ohlc' / 'data'
 data_dir.mkdir(parents=True, exist_ok=True)
 lines = watchlist.read_text(encoding='utf-8-sig').splitlines()
 symbols = dict.fromkeys(line.split('#')[0].strip().upper() for line in lines)
@@ -110,4 +111,4 @@ for s in symbols:
 
 if failed:
     print('Skipped:', ', '.join(failed), flush=True)
-'@ | python -
+'@ | python - "$PSScriptRoot"
