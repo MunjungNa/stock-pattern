@@ -184,6 +184,7 @@ def scan(
     sym: str,
     look_ahead_period: int,
     look_back_period: int,
+    config: dict,
 ) -> List[dict]:
     seen = {}
     results = []
@@ -284,7 +285,7 @@ def scan(
         if not len(pivots):
             break
 
-        result = fn_dict[fn](sym, dfi, pivots)
+        result = fn_dict[fn](sym, dfi, pivots, config)
 
         if result:
             if sym not in seen:
@@ -325,6 +326,7 @@ def main(
                 sym,
                 look_ahead_period,
                 look_back_period,
+                config,
             )
             futures.append(future)
 
